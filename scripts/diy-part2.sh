@@ -11,15 +11,15 @@
 set -euo pipefail
 
 LAN_IP="${LAN_IP:-10.10.10.2}"
-HOSTNAME="${HOSTNAME:-UGREEN-SideRouter}"
+ROUTER_HOSTNAME="${ROUTER_HOSTNAME:-UGREEN-SideRouter}"
 
 # ------------------------------------------------------------------------------
 # 1. 修改默认 IP、主机名与默认语言
 # ------------------------------------------------------------------------------
-echo ">>> [diy-part2] 修改 config_generate 默认 IP 为 ${LAN_IP}，主机名为 ${HOSTNAME}..."
+echo ">>> [diy-part2] 修改 config_generate 默认 IP 为 ${LAN_IP}，主机名为 ${ROUTER_HOSTNAME}..."
 if [ -f package/base-files/files/bin/config_generate ]; then
   sed -i "s/192\.168\.1\.1/${LAN_IP}/g" package/base-files/files/bin/config_generate
-  sed -i "s/ImmortalWrt/${HOSTNAME}/g" package/base-files/files/bin/config_generate
+  sed -i "s/ImmortalWrt/${ROUTER_HOSTNAME}/g" package/base-files/files/bin/config_generate
 fi
 
 # ------------------------------------------------------------------------------

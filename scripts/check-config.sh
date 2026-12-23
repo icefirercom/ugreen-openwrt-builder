@@ -16,8 +16,6 @@ fi
 
 REQUIRED_PKGS=(
   "CONFIG_TARGET_x86_64=y"
-  "CONFIG_PACKAGE_kmod-virtio-net=y"
-  "CONFIG_PACKAGE_kmod-virtio-blk=y"
   "CONFIG_PACKAGE_qemu-ga=y"
   "CONFIG_PACKAGE_dnsmasq-full=y"
   "CONFIG_PACKAGE_nikki=y"
@@ -48,21 +46,40 @@ FORBIDDEN_PKGS=(
 )
 
 MISSING=0
-echo "================ [1/2] 核验必选核心组件 ================"
+echo "================ [1/3] 核验必选核心组件 ================"
 for item in "${REQUIRED_PKGS[@]}"; do
   if grep -qx "${item}" "${CONFIG_FILE}"; then
     echo "  [OK]   ${item}"
   else
     echo "  [FAIL] 缺失必选配置: ${item}"
+    echo "::error::缺失必选配置: ${item}"
     MISSING=$((MISSING + 1))
   fi
 done
 
+echo "================ [2/3] 核验 x86_64 内核 VirtIO 虚拟化支持 ================"
+check_virtio() {
+  local ksym="$1"
+  local pkg="$2"
+  if grep -qx "CONFIG_PACKAGE_${pkg}=y" "${CONFIG_FILE}"; then
+    echo "  [OK]   ${pkg} (作为内核模块包启用)"
+  elif grep -rqx "${ksym}=y" target/linux/x86 target/linux/generic 2>/dev/null; then
+    echo "  [OK]   ${ksym}=y (已原生内置于 x86_64 内核)"
+  else
+    echo "  [FAIL] 未检测到 ${ksym}=y 或 ${pkg}"
+    echo "::error::未检测到 VirtIO 驱动: ${ksym}=y 或 ${pkg}"
+    MISSING=$((MISSING + 1))
+  fi
+}
+check_virtio "CONFIG_VIRTIO_NET" "kmod-virtio-net"
+check_virtio "CONFIG_VIRTIO_BLK" "kmod-virtio-blk"
+
 CONFLICT=0
-echo "================ [2/2] 核验冗余/冲突组件已剔除 ================"
+echo "================ [3/3] 核验冗余/冲突组件已剔除 ================"
 for item in "${FORBIDDEN_PKGS[@]}"; do
   if grep -qx "${item}" "${CONFIG_FILE}"; then
     echo "  [WARN] 检测到不应启用的包: ${item}"
+    echo "::error::检测到不应启用的冲突/冗余包: ${item}"
     CONFLICT=$((CONFLICT + 1))
   else
     echo "  [OK]   已剔除 ${item%=y}"
@@ -71,7 +88,7 @@ done
 
 echo "========================================================"
 if [ "${MISSING}" -gt 0 ]; then
-  echo "::error::共有 ${MISSING} 项核心包未生效，请检查 Feeds / 仓库结构后再编译！"
+  echo "::error::共有 ${MISSING} 项核心包或驱动未生效，请检查 Feeds / 仓库结构后再编译！"
   exit 1
 fi
 

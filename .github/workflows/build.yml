@@ -48,7 +48,7 @@ jobs:
 
     steps:
       - name: 1. Checkout 配置仓库
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 2. 释放 Runner 磁盘空间
         uses: jlumbroso/free-disk-space@main
@@ -91,7 +91,7 @@ jobs:
 
       - name: 5. 恢复 Ccache 编译缓存
         if: env.USE_CCACHE == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: openwrt/.ccache
           key: ccache-${{ env.REPO_BRANCH }}-x86_64-${{ hashFiles('config/x86_64.config', 'scripts/diy-part1.sh') }}-${{ github.run_id }}
@@ -204,7 +204,7 @@ jobs:
           ls -lh "${OUT_DIR}"
 
       - name: 14. 上传工作流构建产物 (Artifacts)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: immortalwrt-ugreen-${{ env.BUILD_TAG }}
           path: release_assets/*
