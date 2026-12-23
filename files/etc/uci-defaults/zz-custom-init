@@ -1,13 +1,18 @@
 #!/bin/sh
 # ==============================================================================
-# 99-custom-init - 首次开机自动执行的旁路由初始化脚本 (uci-defaults)
-# 目标拓扑：
+# zz-custom-init - 首次开机最后执行的旁路由全自动初始化脚本 (uci-defaults)
+# 命名以 zz- 开头，确保严格晚于所有内置插件自身的 00~99 uci-defaults 脚本执行！
+#
+# 目标环境：
 #   - 宿主机：绿联 DXP6800 Pro (UGOS Pro KVM + LinuxBridge)
 #   - 主路由：10.10.10.1
-#   - 旁路由：10.10.10.2/24（单臂 br-lan 桥接，为后期 OAF 保留桥接结构）
-#   - 模式：手动指定部分局域网设备走旁路由，关闭 DHCP 与 IPv6
+#   - 旁路由：10.10.10.2/24（单臂 br-lan 桥接，兼容 Bandix 与后期 OAF）
+#   - 模式：手动指定部分设备走旁路由，关闭 DHCP 与 IPv6
+#   - Nikki：预置旁路由全部最佳参数（TProxy / 关 IPv6 / Fake-IP / 嗅探 / 绕过大陆 IP / 预置 GeoX & Zashboard）
 #   - KMS：开启 vlmcsd 1688 端口，关闭 dnsmasq SRV 自动发现
+#   - Bandix：监听 br-lan，默认开启实时流量、连接与 DNS 监控
 #   - OAF：已随内核编入，默认关闭不自启（后期按需一键开启）
+#   - 界面：默认中文 + Vantage 现代控制台主题与实时大屏
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -27,12 +32,10 @@ uci commit system
 # ------------------------------------------------------------------------------
 # 2. 单臂旁路由网络配置（10.10.10.2 -> 网关 10.10.10.1，彻底关闭局域网 IPv6）
 # ------------------------------------------------------------------------------
-# 移除无用的 WAN / WAN6 接口与 IPv6 ULA 前缀
 uci -q delete network.wan
 uci -q delete network.wan6
 uci -q delete network.globals.ula_prefix
 
-# 保留 br-lan 桥接模式（OpenAppFilter 要求 LAN 为桥接接口），固定旁路由静态地址
 uci set network.lan.proto='static'
 uci set network.lan.ipaddr='10.10.10.2'
 uci set network.lan.netmask='255.255.255.0'
@@ -41,7 +44,6 @@ uci -q delete network.lan.dns
 uci add_list network.lan.dns='10.10.10.1'
 uci add_list network.lan.dns='223.5.5.5'
 
-# 禁用 LAN 接口上的 IPv6 及前缀委派
 uci set network.lan.delegate='0'
 uci set network.lan.ipv6='0'
 uci -q delete network.lan.ip6assign
@@ -57,19 +59,17 @@ uci set dhcp.lan.ndp='disabled'
 uci -q delete dhcp.lan.ra_flags
 uci -q delete dhcp.lan.ra_management
 
-# dnsmasq 适配旁路由：过滤 IPv6 AAAA 解析防止泄漏，放宽局域网域名重绑定保护
 uci set dhcp.@dnsmasq[0].filter_aaaa='1'
 uci set dhcp.@dnsmasq[0].rebind_protection='0'
 uci set dhcp.@dnsmasq[0].cachesize='2048'
 uci commit dhcp
 
-# 彻底禁用 odhcpd（不分发任何 DHCPv6 或 RA 路由通告）
 if [ -x /etc/init.d/odhcpd ]; then
   /etc/init.d/odhcpd disable
 fi
 
 # ------------------------------------------------------------------------------
-# 4. 防火墙配置（fw4 / nftables 单臂旁路由最佳策略 + 兼容 OAF & Nikki）
+# 4. 防火墙配置（fw4 / nftables 单臂旁路由最佳策略，兼容 Nikki / Bandix / OAF）
 # ------------------------------------------------------------------------------
 uci set firewall.@defaults[0].synflood_protect='0'
 uci set firewall.@defaults[0].input='ACCEPT'
@@ -78,7 +78,6 @@ uci set firewall.@defaults[0].forward='ACCEPT'
 uci set firewall.@defaults[0].flow_offloading='0'
 uci set firewall.@defaults[0].flow_offloading_hw='0'
 
-# 配置 LAN 区域开启动态伪装 (masq=1) 避免单臂旁路由不对称路由导致的断流与连接异常
 i=0
 while uci -q get firewall.@zone[$i] >/dev/null 2>&1; do
   zname="$(uci -q get firewall.@zone[$i].name)"
@@ -92,7 +91,6 @@ while uci -q get firewall.@zone[$i] >/dev/null 2>&1; do
   i=$((i + 1))
 done
 
-# 清理无用的 wan 区域与 lan->wan 转发规则（倒序删除避免索引偏移）
 idx=10
 while [ $idx -ge 0 ]; do
   if [ "$(uci -q get firewall.@zone[$idx].name)" = "wan" ]; then
@@ -106,7 +104,52 @@ done
 uci commit firewall
 
 # ------------------------------------------------------------------------------
-# 5. KMS (vlmcsd) 配置：默认启用 1688 端口，明确关闭 dnsmasq SRV 自动发现
+# 5. Nikki (Mihomo) 旁路由最佳默认参数固化（基于 v1.27.0 实测 UCI 字段）
+#    注：仅固化 proxy 与 mixin 通用最佳项，不预设订阅/启用开关，添加订阅勾选启用即可用
+# ------------------------------------------------------------------------------
+if [ -f /etc/config/nikki ]; then
+  # 5.1 代理配置 (proxy)：纯 TProxy + 彻底关闭 IPv6 + 绕过大陆 IP + 局域网/路由器代理
+  uci set nikki.proxy.enabled='1'
+  uci set nikki.proxy.tcp_mode='tproxy'
+  uci set nikki.proxy.udp_mode='tproxy'
+  uci set nikki.proxy.ipv4_dns_hijack='1'
+  uci set nikki.proxy.ipv6_dns_hijack='0'
+  uci set nikki.proxy.ipv4_proxy='1'
+  uci set nikki.proxy.ipv6_proxy='0'
+  uci set nikki.proxy.fake_ip_ping_hijack='1'
+  uci set nikki.proxy.router_proxy='1'
+  uci set nikki.proxy.lan_proxy='1'
+  uci set nikki.proxy.bypass_china_mainland_ip='1'
+  uci set nikki.proxy.bypass_china_mainland_ip6='0'
+
+  # 5.2 混入配置 (mixin)：关闭 TUN / IPv6 / 入站认证，开启嗅探、Fake-IP 过滤与 Geo 自动更新
+  uci set nikki.mixin.log_level='warning'
+  uci set nikki.mixin.mode='rule'
+  uci set nikki.mixin.ipv6='0'
+  uci set nikki.mixin.ui_path='ui'
+  uci set nikki.mixin.ui_url='https://github.com/Zephyruso/zashboard/archive/refs/heads/gh-pages.zip'
+  uci set nikki.mixin.api_listen='0.0.0.0:9090'
+  uci set nikki.mixin.allow_lan='1'
+  uci set nikki.mixin.authentication='0'
+  uci set nikki.mixin.tun_enabled='0'
+  uci set nikki.mixin.unify_delay='1'
+  uci set nikki.mixin.tcp_concurrent='1'
+  uci set nikki.mixin.sniffer='1'
+  uci set nikki.mixin.geox_auto_update='1'
+  uci set nikki.mixin.dns_enabled='1'
+  uci set nikki.mixin.dns_ipv6='0'
+  uci set nikki.mixin.dns_mode='fake-ip'
+  uci set nikki.mixin.fake_ip_filter='1'
+  uci set nikki.mixin.fake_ip_cache='1'
+  uci -q delete nikki.mixin.fake_ip_filters
+  for d in '+.lan' '+.local' '10.10.10.*' '+.msftconnecttest.com' '+.msftncsi.com' 'time.*.com' 'ntp.*.com'; do
+    uci add_list nikki.mixin.fake_ip_filters="$d"
+  done
+  uci commit nikki
+fi
+
+# ------------------------------------------------------------------------------
+# 6. KMS (vlmcsd) 配置：默认启用 1688 端口，明确关闭 dnsmasq SRV 自动发现
 # ------------------------------------------------------------------------------
 if [ -f /etc/config/vlmcsd ]; then
   if uci -q get vlmcsd.config >/dev/null 2>&1; then
@@ -123,7 +166,21 @@ if [ -x /etc/init.d/vlmcsd ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 6. OpenAppFilter (OAF) 配置：保持已编入状态，默认关闭不自启（零开销）
+# 7. Bandix 类爱快终端监控配置：监听 br-lan，默认开启流量、连接与 DNS 监控
+# ------------------------------------------------------------------------------
+if [ -f /etc/config/bandix ]; then
+  uci -q set bandix.general.iface='br-lan'
+  uci -q set bandix.traffic.enabled='1'
+  uci -q set bandix.connections.enabled='1'
+  uci -q set bandix.dns.enabled='1'
+  uci commit bandix
+fi
+if [ -x /etc/init.d/bandix ]; then
+  /etc/init.d/bandix enable
+fi
+
+# ------------------------------------------------------------------------------
+# 8. OpenAppFilter (OAF) 配置：保持已编入状态，默认关闭不自启（零开销）
 # ------------------------------------------------------------------------------
 if [ -f /etc/config/appfilter ]; then
   if uci -q get appfilter.global >/dev/null 2>&1; then
@@ -138,21 +195,14 @@ if [ -x /etc/init.d/appfilter ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 7. LuCI 界面与 Aurora 主题、Dashboard 配套（vnStat 监听 br-lan）
+# 9. LuCI 界面默认中文 + Vantage 现代控制台主题
 # ------------------------------------------------------------------------------
 uci set luci.main.lang='zh_cn'
-if [ -d /www/luci-static/aurora ]; then
-  uci set luci.main.mediaurlbase='/luci-static/aurora'
-  uci set luci.themes.Aurora='/luci-static/aurora'
+if [ -d /www/luci-static/vantage ]; then
+  uci set luci.main.mediaurlbase='/luci-static/vantage'
+  uci set luci.themes.Vantage='/luci-static/vantage'
 fi
 uci commit luci
-
-# 单臂旁路由无 WAN 口，将 vnStat 流量统计默认指向 br-lan 以便 Dashboard 正常绘表
-if [ -f /etc/config/vnstat ]; then
-  uci -q delete vnstat.@vnstat[0].interface
-  uci add_list vnstat.@vnstat[0].interface='br-lan'
-  uci commit vnstat
-fi
 
 # 启用 qemu-guest-agent 方便绿联虚拟机面板获取状态与安全关机
 if [ -x /etc/init.d/qemu-ga ]; then

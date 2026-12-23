@@ -22,10 +22,12 @@ REQUIRED_PKGS=(
   "CONFIG_PACKAGE_luci-app-nikki=y"
   "CONFIG_PACKAGE_vlmcsd=y"
   "CONFIG_PACKAGE_luci-app-vlmcsd=y"
-  "CONFIG_PACKAGE_luci-theme-aurora=y"
-  "CONFIG_PACKAGE_luci-app-aurora-config=y"
-  "CONFIG_PACKAGE_luci-app-dashboard=y"
-  "CONFIG_PACKAGE_vnstat2=y"
+  "CONFIG_PACKAGE_luci-theme-vantage=y"
+  "CONFIG_PACKAGE_luci-app-vantage=y"
+  "CONFIG_PACKAGE_bandix=y"
+  "CONFIG_PACKAGE_luci-app-bandix=y"
+  "CONFIG_PACKAGE_kmod-sched-bpf=y"
+  "CONFIG_PACKAGE_tc-full=y"
 )
 
 if [ "${ENABLE_OAF}" = "true" ]; then
@@ -43,6 +45,7 @@ FORBIDDEN_PKGS=(
   "CONFIG_PACKAGE_luci-app-ksmbd=y"
   "CONFIG_PACKAGE_luci-app-turboacc=y"
   "CONFIG_PACKAGE_kmod-shortcut-fe=y"
+  "CONFIG_PACKAGE_luci-app-dashboard=y"
 )
 
 MISSING=0

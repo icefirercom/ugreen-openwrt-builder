@@ -3,18 +3,49 @@
 # diy-part2.sh - Feeds update & install 后执行
 # 职责：
 #   1. 固化默认 LAN IP (10.10.10.2) 与主机名（恢复出厂也不与 10.10.10.1 冲突）
-#   2. 校验并适配 luci-app-dashboard（原生 OpenWrt Makefile 或 Release 封装双兜底）
-#   3. 校验 vlmcsd / luci-app-vlmcsd 并消除潜在的配置文件覆盖冲突
-#   4. 写入构建日期标识
+#   2. 集成 Vantage 现代控制台主题与仪表盘（自动适配 luci.mk 路径）
+#   3. 集成 Bandix 后端 (x86_64 官方预编译 Release 封装) 与 luci-app-bandix 前端
+#   4. 校验 vlmcsd / luci-app-vlmcsd 并消除潜在的配置文件覆盖冲突
+#   5. 写入构建日期标识
 # 运行目录：ImmortalWrt 源码根目录 (openwrt/)
 # ==============================================================================
 set -euo pipefail
 
 LAN_IP="${LAN_IP:-10.10.10.2}"
 ROUTER_HOSTNAME="${ROUTER_HOSTNAME:-UGREEN-SideRouter}"
+OPENWRT_ROOT="$(pwd)"
 
 # ------------------------------------------------------------------------------
-# 1. 修改默认 IP、主机名与默认语言
+# 通用辅助：从 .ipk 解包出 payload 文件目录（兼容 tar.gz 与 Debian ar 两种格式）
+# ------------------------------------------------------------------------------
+extract_ipk_payload() {
+  local ipk_file="$1"
+  local dest_dir="$2"
+  local work_dir
+  work_dir="$(mktemp -d)"
+  mkdir -p "${dest_dir}"
+
+  (
+    cd "${work_dir}"
+    if ! tar -xzf "${ipk_file}" 2>/dev/null; then
+      ar x "${ipk_file}"
+    fi
+    if [ -f data.tar.gz ]; then
+      tar -xzf data.tar.gz -C "${dest_dir}"
+    elif [ -f data.tar.xz ]; then
+      tar -xJf data.tar.xz -C "${dest_dir}"
+    elif [ -f data.tar.zst ]; then
+      tar --zstd -xf data.tar.zst -C "${dest_dir}"
+    else
+      echo "::error::无法解析 ${ipk_file} 中的 data 归档"
+      exit 1
+    fi
+  )
+  rm -rf "${work_dir}"
+}
+
+# ------------------------------------------------------------------------------
+# 1. 修改默认 IP 与主机名
 # ------------------------------------------------------------------------------
 echo ">>> [diy-part2] 修改 config_generate 默认 IP 为 ${LAN_IP}，主机名为 ${ROUTER_HOSTNAME}..."
 if [ -f package/base-files/files/bin/config_generate ]; then
@@ -23,106 +54,171 @@ if [ -f package/base-files/files/bin/config_generate ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 2. 适配 luci-app-dashboard（自动检测是否为原生 OpenWrt Buildroot Makefile）
+# 2. 集成 Vantage 现代控制台主题 + 实时仪表盘 (anothaDev/luci-theme-vantage)
 # ------------------------------------------------------------------------------
-echo ">>> [diy-part2] 校验并集成 luci-app-dashboard..."
-rm -rf package/luci-app-dashboard
+echo ">>> [diy-part2] 集成 Vantage 主题与仪表盘包..."
+rm -rf package/vantage
+mkdir -p package/vantage
 
-DASH_SRC="/tmp/luci-app-dashboard-src"
-DASH_MAKEFILE=""
+VANTAGE_SRC="/tmp/vantage-src"
+VANTAGE_FOUND=0
 
-if [ -f "${DASH_SRC}/Makefile" ] && grep -Eq 'rules\.mk|luci\.mk|BuildPackage' "${DASH_SRC}/Makefile"; then
-  DASH_MAKEFILE="${DASH_SRC}/Makefile"
-else
-  # 检查是否存在子目录包含 OpenWrt Makefile
-  FOUND_MK="$(find "${DASH_SRC}" -maxdepth 3 -name Makefile -exec grep -lE 'rules\.mk|luci\.mk|BuildPackage' {} + 2>/dev/null | head -n 1 || true)"
-  if [ -n "${FOUND_MK}" ]; then
-    DASH_MAKEFILE="${FOUND_MK}"
+# 查找仓库中所有包含 OpenWrt Makefile 的子包（如 luci-theme-vantage / luci-app-vantage / luci-app-vantage-traffic）
+while IFS= read -r mkfile; do
+  [ -z "${mkfile}" ] && continue
+  pkg_dir="$(dirname "${mkfile}")"
+  pkg_base="$(basename "${pkg_dir}")"
+  # 如果 Makefile 就在仓库根目录，则直接作为 luci-theme-vantage
+  if [ "${pkg_dir}" = "${VANTAGE_SRC}" ]; then
+    pkg_base="luci-theme-vantage"
   fi
+  echo ">>> [diy-part2] 发现 Vantage 子包: ${pkg_base} (${mkfile})"
+  cp -a "${pkg_dir}" "package/vantage/${pkg_base}"
+  # 统一修正相对 luci.mk 引用路径，避免目录层级变化导致找不到 luci.mk
+  sed -i -E 's|include[[:space:]]+(\.\./)+luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' "package/vantage/${pkg_base}/Makefile"
+  VANTAGE_FOUND=$((VANTAGE_FOUND + 1))
+done < <(find "${VANTAGE_SRC}" -maxdepth 3 -name Makefile -exec grep -lE 'rules\.mk|luci\.mk|BuildPackage' {} + 2>/dev/null)
+
+if [ "${VANTAGE_FOUND}" -eq 0 ]; then
+  echo "::error::未在 anothaDev/luci-theme-vantage 中检测到 OpenWrt Makefile，请检查上游仓库结构！"
+  exit 1
 fi
 
-if [ -n "${DASH_MAKEFILE}" ]; then
-  DASH_DIR="$(dirname "${DASH_MAKEFILE}")"
-  echo ">>> [diy-part2] 检测到原生 OpenWrt Makefile: ${DASH_MAKEFILE}"
-  cp -a "${DASH_DIR}" package/luci-app-dashboard
-else
-  echo ">>> [diy-part2] 未检测到 buildroot Makefile，自动从最新 Release 封装为标准 OpenWrt 包..."
-  mkdir -p package/luci-app-dashboard/files
-  TMP_WORK="/tmp/luci-app-dashboard-pkg"
-  rm -rf "${TMP_WORK}"
-  mkdir -p "${TMP_WORK}"
+# ------------------------------------------------------------------------------
+# 3. 集成 Bandix 后端 (x86_64 官方预编译 Release) 与 luci-app-bandix 前端
+# ------------------------------------------------------------------------------
+echo ">>> [diy-part2] 集成 Bandix 后端 (x86_64 预编译包，避免耗时交叉编译 Rust/eBPF)..."
+rm -rf package/bandix
+mkdir -p package/bandix/files
 
-  # 获取最新 Release 中的无架构 .ipk 包（纯前端/脚本文件，便于在任意架构标准解包封装为 25.12 原生 apk）
-  RELEASE_JSON="$(curl -fsSL https://api.github.com/repos/OppsError404/luci-app-dashboard/releases/latest)"
-  IPK_URL="$(printf '%s' "${RELEASE_JSON}" | grep -oE 'https://github\.com/OppsError404/luci-app-dashboard/releases/download/[^"]+\.ipk' | head -n 1 || true)"
-  REL_TAG="$(printf '%s' "${RELEASE_JSON}" | grep -oE '"tag_name"\s*:\s*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"/\1/' | sed 's/^v//' || echo "2.0.0")"
-  PKG_VER="${REL_TAG%%-*}"
-  PKG_VER="${PKG_VER:-2.0.0}"
+BANDIX_REL_JSON="$(curl -fsSL https://api.github.com/repos/timsaya/openwrt-bandix/releases/latest)"
+BANDIX_TAG="$(printf '%s' "${BANDIX_REL_JSON}" | grep -oE '"tag_name"\s*:\s*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"/\1/' | sed 's/^v//' || echo "0.3.0")"
+BANDIX_VER="${BANDIX_TAG%%-*}"
+BANDIX_VER="${BANDIX_VER:-0.3.0}"
 
-  if [ -z "${IPK_URL}" ]; then
-    echo "::error::无法从 OppsError404/luci-app-dashboard Release 获取安装包链接"
-    exit 1
-  fi
+# 优先匹配 x86_64 的 .ipk（跨版本解包最通用，再由 25.12 Buildroot 重新封为原生 .apk）
+BANDIX_IPK_URL="$(printf '%s' "${BANDIX_REL_JSON}" | grep -oE 'https://github\.com/timsaya/openwrt-bandix/releases/download/[^"]+x86_64[^"]*\.ipk' | head -n 1 || true)"
 
-  echo ">>> [diy-part2] 下载官方发布包: ${IPK_URL}"
-  curl -fsSL -o "${TMP_WORK}/dashboard.ipk" "${IPK_URL}"
+if [ -z "${BANDIX_IPK_URL}" ]; then
+  echo "::error::未在 timsaya/openwrt-bandix 最新 Release 中找到 x86_64 .ipk 安装包！"
+  echo ">>> 可用资产列表："
+  printf '%s' "${BANDIX_REL_JSON}" | grep -oE 'https://github\.com/timsaya/openwrt-bandix/releases/download/[^"]+' || true
+  exit 1
+fi
 
-  # ipk 可能是 tar.gz 格式或 Debian ar 格式，两种均兼容解包
-  OPENWRT_ROOT="$(pwd)"
-  (
-    cd "${TMP_WORK}"
-    if ! tar -xzf dashboard.ipk 2>/dev/null; then
-      ar x dashboard.ipk
-    fi
-    if [ -f data.tar.gz ]; then
-      tar -xzf data.tar.gz -C "${OPENWRT_ROOT}/package/luci-app-dashboard/files"
-    elif [ -f data.tar.xz ]; then
-      tar -xJf data.tar.xz -C "${OPENWRT_ROOT}/package/luci-app-dashboard/files"
-    elif [ -f data.tar.zst ]; then
-      tar --zstd -xf data.tar.zst -C "${OPENWRT_ROOT}/package/luci-app-dashboard/files"
-    else
-      echo "::error::无法解析 luci-app-dashboard.ipk 中的 data 归档"
-      exit 1
-    fi
-  )
+echo ">>> [diy-part2] 下载 Bandix x86_64 后端包: ${BANDIX_IPK_URL}"
+TMP_BANDIX_IPK="/tmp/bandix-x86_64.ipk"
+curl -fsSL -o "${TMP_BANDIX_IPK}" "${BANDIX_IPK_URL}"
+extract_ipk_payload "${TMP_BANDIX_IPK}" "${OPENWRT_ROOT}/package/bandix/files"
+rm -f "${TMP_BANDIX_IPK}"
 
-  cat > package/luci-app-dashboard/Makefile <<EOF
+cat > package/bandix/Makefile <<EOF
 include \$(TOPDIR)/rules.mk
 
-PKG_NAME:=luci-app-dashboard
-PKG_VERSION:=${PKG_VER}
+PKG_NAME:=bandix
+PKG_VERSION:=${BANDIX_VER}
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 
+# 禁止 strip 预编译的 Rust+Aya eBPF 二进制，避免破坏内嵌 eBPF 字节码段
+STRIP:=:
+RSTRIP:=:
+PKG_CHECK_FORMAT_SECURITY:=0
+
 include \$(INCLUDE_DIR)/package.mk
 
-define Package/luci-app-dashboard
-  SECTION:=luci
-  CATEGORY:=LuCI
-  SUBMENU:=3. Applications
-  TITLE:=LuCI Realtime System Monitoring Dashboard
-  DEPENDS:=+luci-base +curl +vnstat2
-  PKGARCH:=all
+define Package/bandix
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=Bandix eBPF Network Traffic Monitor Daemon
+  DEPENDS:=+kmod-sched-core +kmod-sched-bpf +tc-full
 endef
 
-define Package/luci-app-dashboard/description
-  Realtime system monitoring dashboard and vnStat traffic manager for OpenWrt LuCI.
+define Package/bandix/description
+  Lightweight eBPF-based per-device real-time traffic, rate limit, and DNS monitor for OpenWrt.
 endef
 
 define Build/Compile
 endef
 
-define Package/luci-app-dashboard/install
+define Package/bandix/install
 	\$(CP) ./files/* \$(1)/
 endef
 
-\$(eval \$(call BuildPackage,luci-app-dashboard))
+\$(eval \$(call BuildPackage,bandix))
 EOF
-  rm -rf "${TMP_WORK}"
+
+echo ">>> [diy-part2] 集成 luci-app-bandix 前端..."
+rm -rf package/luci-app-bandix
+BANDIX_UI_SRC="/tmp/luci-app-bandix-src"
+BANDIX_UI_MK=""
+
+if [ -f "${BANDIX_UI_SRC}/Makefile" ] && grep -Eq 'rules\.mk|luci\.mk|BuildPackage' "${BANDIX_UI_SRC}/Makefile"; then
+  BANDIX_UI_MK="${BANDIX_UI_SRC}/Makefile"
+else
+  BANDIX_UI_MK="$(find "${BANDIX_UI_SRC}" -maxdepth 3 -name Makefile -exec grep -lE 'rules\.mk|luci\.mk|BuildPackage' {} + 2>/dev/null | head -n 1 || true)"
+fi
+
+if [ -n "${BANDIX_UI_MK}" ]; then
+  echo ">>> [diy-part2] 检测到 luci-app-bandix 原生 OpenWrt Makefile: ${BANDIX_UI_MK}"
+  cp -a "$(dirname "${BANDIX_UI_MK}")" package/luci-app-bandix
+  sed -i -E 's|include[[:space:]]+(\.\./)+luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-bandix/Makefile
+else
+  echo ">>> [diy-part2] 从 timsaya/luci-app-bandix 最新 Release 封装标准 OpenWrt 包..."
+  mkdir -p package/luci-app-bandix/files
+  UI_REL_JSON="$(curl -fsSL https://api.github.com/repos/timsaya/luci-app-bandix/releases/latest)"
+  UI_IPK_URL="$(printf '%s' "${UI_REL_JSON}" | grep -oE 'https://github\.com/timsaya/luci-app-bandix/releases/download/[^"]+\.ipk' | grep -v 'i18n' | head -n 1 || true)"
+  UI_ZH_URL="$(printf '%s' "${UI_REL_JSON}" | grep -oE 'https://github\.com/timsaya/luci-app-bandix/releases/download/[^"]+zh-cn[^"]*\.ipk' | head -n 1 || true)"
+
+  if [ -z "${UI_IPK_URL}" ]; then
+    echo "::error::无法从 timsaya/luci-app-bandix Release 获取前端 .ipk 链接！"
+    exit 1
+  fi
+
+  echo ">>> [diy-part2] 下载 luci-app-bandix: ${UI_IPK_URL}"
+  curl -fsSL -o /tmp/luci-app-bandix.ipk "${UI_IPK_URL}"
+  extract_ipk_payload /tmp/luci-app-bandix.ipk "${OPENWRT_ROOT}/package/luci-app-bandix/files"
+  rm -f /tmp/luci-app-bandix.ipk
+
+  if [ -n "${UI_ZH_URL}" ]; then
+    echo ">>> [diy-part2] 顺手合入中文语言包: ${UI_ZH_URL}"
+    curl -fsSL -o /tmp/luci-i18n-bandix.ipk "${UI_ZH_URL}"
+    extract_ipk_payload /tmp/luci-i18n-bandix.ipk "${OPENWRT_ROOT}/package/luci-app-bandix/files"
+    rm -f /tmp/luci-i18n-bandix.ipk
+  fi
+
+  cat > package/luci-app-bandix/Makefile <<EOF
+include \$(TOPDIR)/rules.mk
+
+PKG_NAME:=luci-app-bandix
+PKG_VERSION:=${BANDIX_VER}
+PKG_RELEASE:=1
+PKG_LICENSE:=MIT
+
+include \$(INCLUDE_DIR)/package.mk
+
+define Package/luci-app-bandix
+  SECTION:=luci
+  CATEGORY:=LuCI
+  SUBMENU:=3. Applications
+  TITLE:=LuCI Support for Bandix Traffic Monitor
+  DEPENDS:=+luci-base +bandix
+  PKGARCH:=all
+endef
+
+define Build/Compile
+endef
+
+define Package/luci-app-bandix/install
+	\$(CP) ./files/* \$(1)/
+endef
+
+\$(eval \$(call BuildPackage,luci-app-bandix))
+EOF
 fi
 
 # ------------------------------------------------------------------------------
-# 3. 校验 KMS (vlmcsd & luci-app-vlmcsd) 并检查潜在配置覆盖冲突
+# 4. 校验 KMS (vlmcsd & luci-app-vlmcsd) 并检查潜在配置覆盖冲突
 # ------------------------------------------------------------------------------
 echo ">>> [diy-part2] 校验 vlmcsd 与 luci-app-vlmcsd 软件包状态..."
 if [ -z "$(find feeds package -maxdepth 4 -path '*/vlmcsd/Makefile' 2>/dev/null | head -n 1 || true)" ]; then
@@ -134,7 +230,6 @@ if [ -z "$(find feeds package -maxdepth 4 -path '*/luci-app-vlmcsd/Makefile' 2>/
   git clone --depth=1 https://github.com/cokebar/luci-app-vlmcsd.git package/luci-app-vlmcsd
 fi
 
-# 检查是否存在两个包同时安装 /etc/config/vlmcsd 导致 25.12 apk 打包冲突
 VLMCSD_PKG_MK="$(find feeds package -maxdepth 4 -path '*/vlmcsd/Makefile' 2>/dev/null | head -n 1 || true)"
 LUCI_VLMCSD_MK="$(find feeds package -maxdepth 4 -path '*/luci-app-vlmcsd/Makefile' 2>/dev/null | head -n 1 || true)"
 echo ">>> [diy-part2] vlmcsd Makefile: ${VLMCSD_PKG_MK:-NOT_FOUND}"
@@ -150,7 +245,7 @@ if [ -n "${VLMCSD_PKG_MK}" ] && [ -n "${LUCI_VLMCSD_MK}" ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 4. 校验 OpenAppFilter 存在性并打印包路径
+# 5. 校验 OpenAppFilter 存在性并打印包路径
 # ------------------------------------------------------------------------------
 if [ -d package/OpenAppFilter ]; then
   echo ">>> [diy-part2] 已集成 OpenAppFilter 子包："
@@ -158,7 +253,7 @@ if [ -d package/OpenAppFilter ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 5. 写入固件版本定制标识
+# 6. 写入固件版本定制标识
 # ------------------------------------------------------------------------------
 BUILD_DATE="$(date +%Y.%m.%d)"
 if [ -f package/base-files/files/etc/openwrt_release ]; then

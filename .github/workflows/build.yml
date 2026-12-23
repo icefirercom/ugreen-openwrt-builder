@@ -99,7 +99,7 @@ jobs:
             ccache-${{ env.REPO_BRANCH }}-x86_64-${{ hashFiles('config/x86_64.config', 'scripts/diy-part1.sh') }}-
             ccache-${{ env.REPO_BRANCH }}-x86_64-
 
-      - name: 6. 执行 diy-part1.sh（添加 Nikki 源与拉取第三方插件）
+      - name: 6. 执行 diy-part1.sh（添加 Nikki 源与拉取 Vantage / Bandix / OAF）
         run: |
           chmod +x scripts/diy-part1.sh scripts/diy-part2.sh scripts/check-config.sh
           cd openwrt
@@ -111,12 +111,12 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: 8. 执行 diy-part2.sh（默认 IP、Dashboard 与 KMS 冲突校验）
+      - name: 8. 执行 diy-part2.sh（默认 IP、Vantage、Bandix 与 KMS 集成校验）
         run: |
           cd openwrt
           ../scripts/diy-part2.sh
 
-      - name: 9. 载入精简配置与预置旁路由初始化文件
+      - name: 9. 载入精简配置、预置初始化脚本及 Nikki 离线资源（GeoX + Zashboard）
         run: |
           cp -f config/x86_64.config openwrt/.config
           if [ "${ENABLE_OAF}" != "true" ]; then
@@ -125,9 +125,31 @@ jobs:
           if [ "${USE_CCACHE}" != "true" ]; then
             sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' openwrt/.config
           fi
-          mkdir -p openwrt/files
+          mkdir -p openwrt/files/etc/nikki/run/ui
           cp -a files/. openwrt/files/
           chmod +x openwrt/files/etc/uci-defaults/*
+
+          echo ">>> 预置最新 GeoIP / GeoSite 数据库，彻底避免首次开机冷启动下载超时..."
+          curl -fsSL -o openwrt/files/etc/nikki/run/geoip.metadb \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.metadb
+          curl -fsSL -o openwrt/files/etc/nikki/run/geosite.dat \
+            https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat
+
+          echo ">>> 预置最新 Zashboard Web 面板至 /etc/nikki/run/ui/..."
+          curl -fsSL -o /tmp/zashboard.zip \
+            https://github.com/Zephyruso/zashboard/archive/refs/heads/gh-pages.zip
+          rm -rf /tmp/zashboard-extract
+          unzip -q /tmp/zashboard.zip -d /tmp/zashboard-extract
+          ZASH_DIR="$(find /tmp/zashboard-extract -maxdepth 2 -name index.html -printf '%h\n' | head -n 1 || true)"
+          if [ -z "${ZASH_DIR}" ]; then
+            echo "::error::无法在 Zashboard 压缩包中定位 index.html！"
+            exit 1
+          fi
+          cp -a "${ZASH_DIR}/." openwrt/files/etc/nikki/run/ui/
+          rm -rf /tmp/zashboard.zip /tmp/zashboard-extract
+          chmod -R u+rwX,go+rX openwrt/files/etc/nikki/run
+          ls -lh openwrt/files/etc/nikki/run/geoip.metadb openwrt/files/etc/nikki/run/geosite.dat openwrt/files/etc/nikki/run/ui/index.html
+
           cd openwrt
           make defconfig
 
@@ -191,8 +213,10 @@ jobs:
             echo "ImmortalWrt Branch: ${REPO_BRANCH} (commit ${OPENWRT_COMMIT})"
             echo "Enable OAF: ${ENABLE_OAF} (default disabled on boot)"
             echo "Preset LAN: 10.10.10.2/24 -> Gateway 10.10.10.1 (DHCP/IPv6 disabled)"
+            echo "Preset Nikki: TProxy / IPv6 off / Fake-IP / Sniffer / Bypass CN / Preloaded GeoX + Zashboard"
             echo "Preset KMS: vlmcsd enabled (port 1688, SRV auto_activate disabled)"
-            echo "Preset UI: Aurora Theme + luci-app-dashboard"
+            echo "Preset Monitor: Bandix (eBPF on br-lan)"
+            echo "Preset UI: Vantage Theme + Live Dashboard (zh_cn)"
             echo ""
             if [ -n "${MANIFEST_SRC}" ]; then
               echo "=== Installed Packages ==="
@@ -222,8 +246,8 @@ jobs:
 
             - **源码基底**：`ImmortalWrt ${{ env.REPO_BRANCH }}` (`${{ env.OPENWRT_COMMIT }}`)
             - **默认网络**：`10.10.10.2/24`（网关 `10.10.10.1`，关闭 DHCP、彻底关闭局域网 IPv6）
-            - **核心栈**：`Nikki (Mihomo)` + `KMS (vlmcsd:1688，无 SRV 自动发现)` + `OpenAppFilter (默认关闭待启用)`
-            - **界面优化**：`Aurora` 现代主题 + `luci-app-dashboard` 实时监控仪表盘 + 全中文
+            - **核心栈**：`Nikki (Mihomo，已预置旁路由最佳参数 + GeoX + Zashboard 面板)` + `KMS (vlmcsd:1688，无 SRV)` + `Bandix (eBPF 类爱快终端监控)` + `OpenAppFilter (默认关闭待启用)`
+            - **界面优化**：`Vantage` 现代控制台主题与自带实时网络大屏 + 全中文
             - **镜像文件说明**：
               - `*-bios.qcow2`：⭐ **绿联 UGOS Pro 首次导入首选**（BIOS 引导 + SATA 磁盘总线 + VirtIO 网卡）
               - `*-efi.qcow2`：UEFI 引导备选镜像

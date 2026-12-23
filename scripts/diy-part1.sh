@@ -12,10 +12,13 @@ if ! grep -q "nikkinikki-org/OpenWrt-nikki" feeds.conf.default; then
   echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >> feeds.conf.default
 fi
 
-echo ">>> [diy-part1] 克隆 Aurora 现代主题及配置插件..."
-rm -rf package/luci-theme-aurora package/luci-app-aurora-config
-git clone --depth=1 https://github.com/eamonxg/luci-theme-aurora.git package/luci-theme-aurora
-git clone --depth=1 https://github.com/eamonxg/luci-app-aurora-config.git package/luci-app-aurora-config
+echo ">>> [diy-part1] 预拉取 Vantage 现代控制台主题与仪表盘源码..."
+rm -rf /tmp/vantage-src
+git clone --depth=1 https://github.com/anothaDev/luci-theme-vantage.git /tmp/vantage-src
+
+echo ">>> [diy-part1] 预拉取 Bandix 前端 LuCI 源码（后端 x86_64 二进制在 diy-part2 从官方 Release 集成）..."
+rm -rf /tmp/luci-app-bandix-src
+git clone --depth=1 https://github.com/timsaya/luci-app-bandix.git /tmp/luci-app-bandix-src
 
 if [ "${ENABLE_OAF}" = "true" ]; then
   echo ">>> [diy-part1] 克隆 OpenAppFilter (OAF) 源码（随内核一起编译，固件默认关闭）..."
@@ -24,9 +27,5 @@ if [ "${ENABLE_OAF}" = "true" ]; then
 else
   echo ">>> [diy-part1] 已按参数跳过 OpenAppFilter (ENABLE_OAF=${ENABLE_OAF})"
 fi
-
-echo ">>> [diy-part1] 预拉取 luci-app-dashboard 源码到暂存目录（由 diy-part2 自动校验打包结构）..."
-rm -rf /tmp/luci-app-dashboard-src
-git clone --depth=1 https://github.com/OppsError404/luci-app-dashboard.git /tmp/luci-app-dashboard-src
 
 echo ">>> [diy-part1] 完成。"
