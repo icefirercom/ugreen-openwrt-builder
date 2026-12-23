@@ -1,0 +1,12 @@
+# Local build / temp artifacts
+openwrt/
+bin/
+dl/
+tmp/
+*.img
+*.img.gz
+*.qcow2
+*.vmdk
+*.log
+.DS_Store
+Thumbs.db

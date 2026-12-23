@@ -1,0 +1,230 @@
+name: Build ImmortalWrt 25.12 (UGREEN DXP6800 Pro)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ImmortalWrt 源码分支'
+        required: true
+        default: 'openwrt-25.12'
+        type: choice
+        options:
+          - openwrt-25.12
+          - openwrt-24.10
+      enable_oaf:
+        description: '编入 OpenAppFilter (默认关闭不自启，后期一键启用)'
+        required: true
+        default: true
+        type: boolean
+      use_ccache:
+        description: '启用 Ccache 缓存加速二次编译'
+        required: true
+        default: true
+        type: boolean
+      publish_release:
+        description: '编译完成后自动发布到 GitHub Releases'
+        required: true
+        default: true
+        type: boolean
+  # 如需每月自动拉取最新补丁编译，取消下面两行注释即可
+  # schedule:
+  #   - cron: '0 20 1 * *'
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt.git
+  REPO_BRANCH: ${{ inputs.branch || 'openwrt-25.12' }}
+  ENABLE_OAF: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.enable_oaf) || 'true' }}
+  USE_CCACHE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.use_ccache) || 'true' }}
+  PUBLISH_RELEASE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.publish_release) || 'true' }}
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: 1. Checkout 配置仓库
+        uses: actions/checkout@v4
+
+      - name: 2. 释放 Runner 磁盘空间
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: false
+
+      - name: 3. 安装 ImmortalWrt 编译环境依赖与 qemu-utils
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -y
+          if ! sudo -E bash -c 'bash <(curl -fsSL https://build-scripts.immortalwrt.org/init_build_environment.sh)'; then
+            echo "::warning::官方初始化脚本拉取失败，回退至 apt 显式依赖安装..."
+            sudo apt-get install -y \
+              ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+              bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gettext \
+              gcc-multilib g++-multilib git gperf haveged help2man intltool lib32gcc-s1 \
+              libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+              libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
+              libyaml-dev lld llvm lrzsz msmtp nano ninja-build p7zip p7zip-full patch \
+              pkgconf python3 python3-dev python3-pip python3-ply python3-docutils \
+              python3-pyelftools python3-setuptools qemu-utils re2c rsync scons \
+              squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget \
+              xmlto xxd zlib1g-dev zstd genisoimage
+          fi
+          sudo apt-get install -y qemu-utils ccache zstd binutils
+          sudo apt-get clean
+          df -hT
+
+      - name: 4. 克隆 ImmortalWrt 源码 (${{ env.REPO_BRANCH }})
+        run: |
+          git clone --depth=1 --single-branch -b "${REPO_BRANCH}" "${REPO_URL}" openwrt
+          echo "OPENWRT_COMMIT=$(git -C openwrt rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: 5. 恢复 Ccache 编译缓存
+        if: env.USE_CCACHE == 'true'
+        uses: actions/cache@v4
+        with:
+          path: openwrt/.ccache
+          key: ccache-${{ env.REPO_BRANCH }}-x86_64-${{ hashFiles('config/x86_64.config', 'scripts/diy-part1.sh') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.REPO_BRANCH }}-x86_64-${{ hashFiles('config/x86_64.config', 'scripts/diy-part1.sh') }}-
+            ccache-${{ env.REPO_BRANCH }}-x86_64-
+
+      - name: 6. 执行 diy-part1.sh（添加 Nikki 源与拉取第三方插件）
+        run: |
+          chmod +x scripts/diy-part1.sh scripts/diy-part2.sh scripts/check-config.sh
+          cd openwrt
+          ../scripts/diy-part1.sh
+
+      - name: 7. 更新并安装 Feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 8. 执行 diy-part2.sh（默认 IP、Dashboard 与 KMS 冲突校验）
+        run: |
+          cd openwrt
+          ../scripts/diy-part2.sh
+
+      - name: 9. 载入精简配置与预置旁路由初始化文件
+        run: |
+          cp -f config/x86_64.config openwrt/.config
+          if [ "${ENABLE_OAF}" != "true" ]; then
+            sed -i '/CONFIG_PACKAGE_kmod-oaf=y/d; /CONFIG_PACKAGE_appfilter=y/d; /CONFIG_PACKAGE_luci-app-oaf=y/d' openwrt/.config
+          fi
+          if [ "${USE_CCACHE}" != "true" ]; then
+            sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' openwrt/.config
+          fi
+          mkdir -p openwrt/files
+          cp -a files/. openwrt/files/
+          chmod +x openwrt/files/etc/uci-defaults/*
+          cd openwrt
+          make defconfig
+
+      - name: 10. 编译前快速门禁检查（核验核心插件 & 冗余剔除）
+        run: |
+          cd openwrt
+          ../scripts/check-config.sh .config
+
+      - name: 11. 下载源码依赖包 (make download)
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \; -delete
+          make download -j4
+
+      - name: 12. 编译固件
+        working-directory: openwrt
+        run: |
+          echo ">>> 使用 $(nproc) 个线程开始编译 ImmortalWrt (${REPO_BRANCH})..."
+          make -j$(nproc) || make -j1 V=s
+
+      - name: 13. 打包产物并转换绿联专用 .qcow2 镜像
+        run: |
+          BUILD_TAG="v$(date +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
+          echo "BUILD_TAG=${BUILD_TAG}" >> "$GITHUB_ENV"
+
+          OUT_DIR="${GITHUB_WORKSPACE}/release_assets"
+          mkdir -p "${OUT_DIR}"
+          TARGET_DIR="${GITHUB_WORKSPACE}/openwrt/bin/targets/x86/64"
+
+          ls -lh "${TARGET_DIR}"
+
+          BIOS_IMG_GZ="$(find "${TARGET_DIR}" -maxdepth 1 -name '*-generic-squashfs-combined.img.gz' | head -n 1 || true)"
+          EFI_IMG_GZ="$(find "${TARGET_DIR}" -maxdepth 1 -name '*-generic-squashfs-combined-efi.img.gz' | head -n 1 || true)"
+
+          if [ -z "${BIOS_IMG_GZ}" ]; then
+            echo "::error::未找到编译生成的 generic-squashfs-combined.img.gz 镜像！"
+            exit 1
+          fi
+
+          # 1) 保留 sysupgrade 压缩镜像（用于后续 OpenWrt Web 后台在线保留配置升级）
+          cp "${BIOS_IMG_GZ}" "${OUT_DIR}/immortalwrt-${REPO_BRANCH#openwrt-}-ugreen-x86_64-bios-sysupgrade.img.gz"
+
+          # 2) 转换为压缩 qcow2（绿联 UGOS Pro 虚拟机直接导入，BIOS 引导推荐）
+          gzip -dc "${BIOS_IMG_GZ}" > /tmp/bios.img
+          qemu-img convert -f raw -O qcow2 -c /tmp/bios.img "${OUT_DIR}/immortalwrt-${REPO_BRANCH#openwrt-}-ugreen-x86_64-bios.qcow2"
+          rm -f /tmp/bios.img
+
+          if [ -n "${EFI_IMG_GZ}" ]; then
+            cp "${EFI_IMG_GZ}" "${OUT_DIR}/immortalwrt-${REPO_BRANCH#openwrt-}-ugreen-x86_64-efi-sysupgrade.img.gz"
+            gzip -dc "${EFI_IMG_GZ}" > /tmp/efi.img
+            qemu-img convert -f raw -O qcow2 -c /tmp/efi.img "${OUT_DIR}/immortalwrt-${REPO_BRANCH#openwrt-}-ugreen-x86_64-efi.qcow2"
+            rm -f /tmp/efi.img
+          fi
+
+          # 3) 生成构建清单与校验和
+          MANIFEST_SRC="$(find "${TARGET_DIR}" -maxdepth 1 -name '*.manifest' | head -n 1 || true)"
+          {
+            echo "Build Tag: ${BUILD_TAG}"
+            echo "Build Date: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+            echo "ImmortalWrt Branch: ${REPO_BRANCH} (commit ${OPENWRT_COMMIT})"
+            echo "Enable OAF: ${ENABLE_OAF} (default disabled on boot)"
+            echo "Preset LAN: 10.10.10.2/24 -> Gateway 10.10.10.1 (DHCP/IPv6 disabled)"
+            echo "Preset KMS: vlmcsd enabled (port 1688, SRV auto_activate disabled)"
+            echo "Preset UI: Aurora Theme + luci-app-dashboard"
+            echo ""
+            if [ -n "${MANIFEST_SRC}" ]; then
+              echo "=== Installed Packages ==="
+              cat "${MANIFEST_SRC}"
+            fi
+          } > "${OUT_DIR}/build-manifest.txt"
+
+          (cd "${OUT_DIR}" && sha256sum *.qcow2 *.img.gz > sha256sums.txt)
+          ls -lh "${OUT_DIR}"
+
+      - name: 14. 上传工作流构建产物 (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-ugreen-${{ env.BUILD_TAG }}
+          path: release_assets/*
+          retention-days: 14
+
+      - name: 15. 发布到 GitHub Releases
+        if: env.PUBLISH_RELEASE == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.BUILD_TAG }}
+          name: ImmortalWrt ${{ env.REPO_BRANCH }} UGREEN SideRouter (${{ env.BUILD_TAG }})
+          files: release_assets/*
+          body: |
+            ### 绿联 DXP6800 Pro 专用纯净旁路由固件
+
+            - **源码基底**：`ImmortalWrt ${{ env.REPO_BRANCH }}` (`${{ env.OPENWRT_COMMIT }}`)
+            - **默认网络**：`10.10.10.2/24`（网关 `10.10.10.1`，关闭 DHCP、彻底关闭局域网 IPv6）
+            - **核心栈**：`Nikki (Mihomo)` + `KMS (vlmcsd:1688，无 SRV 自动发现)` + `OpenAppFilter (默认关闭待启用)`
+            - **界面优化**：`Aurora` 现代主题 + `luci-app-dashboard` 实时监控仪表盘 + 全中文
+            - **镜像文件说明**：
+              - `*-bios.qcow2`：⭐ **绿联 UGOS Pro 首次导入首选**（BIOS 引导 + SATA 磁盘总线 + VirtIO 网卡）
+              - `*-efi.qcow2`：UEFI 引导备选镜像
+              - `*-bios-sysupgrade.img.gz`：后续在 OpenWrt 后台 **系统 → 备份与升级** 直接在线保留配置无损升级使用

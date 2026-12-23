@@ -1,0 +1,162 @@
+#!/bin/sh
+# ==============================================================================
+# 99-custom-init - 首次开机自动执行的旁路由初始化脚本 (uci-defaults)
+# 目标拓扑：
+#   - 宿主机：绿联 DXP6800 Pro (UGOS Pro KVM + LinuxBridge)
+#   - 主路由：10.10.10.1
+#   - 旁路由：10.10.10.2/24（单臂 br-lan 桥接，为后期 OAF 保留桥接结构）
+#   - 模式：手动指定部分局域网设备走旁路由，关闭 DHCP 与 IPv6
+#   - KMS：开启 vlmcsd 1688 端口，关闭 dnsmasq SRV 自动发现
+#   - OAF：已随内核编入，默认关闭不自启（后期按需一键开启）
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. 系统基础设置（主机名、时区、国内 NTP）
+# ------------------------------------------------------------------------------
+uci set system.@system[0].hostname='UGREEN-SideRouter'
+uci set system.@system[0].timezone='CST-8'
+uci set system.@system[0].zonename='Asia/Shanghai'
+
+uci -q delete system.ntp.server
+uci add_list system.ntp.server='ntp.aliyun.com'
+uci add_list system.ntp.server='ntp.tencent.com'
+uci add_list system.ntp.server='cn.pool.ntp.org'
+uci add_list system.ntp.server='time.cloudflare.com'
+uci commit system
+
+# ------------------------------------------------------------------------------
+# 2. 单臂旁路由网络配置（10.10.10.2 -> 网关 10.10.10.1，彻底关闭局域网 IPv6）
+# ------------------------------------------------------------------------------
+# 移除无用的 WAN / WAN6 接口与 IPv6 ULA 前缀
+uci -q delete network.wan
+uci -q delete network.wan6
+uci -q delete network.globals.ula_prefix
+
+# 保留 br-lan 桥接模式（OpenAppFilter 要求 LAN 为桥接接口），固定旁路由静态地址
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr='10.10.10.2'
+uci set network.lan.netmask='255.255.255.0'
+uci set network.lan.gateway='10.10.10.1'
+uci -q delete network.lan.dns
+uci add_list network.lan.dns='10.10.10.1'
+uci add_list network.lan.dns='223.5.5.5'
+
+# 禁用 LAN 接口上的 IPv6 及前缀委派
+uci set network.lan.delegate='0'
+uci set network.lan.ipv6='0'
+uci -q delete network.lan.ip6assign
+uci commit network
+
+# ------------------------------------------------------------------------------
+# 3. DHCP 与 DNS 配置（关闭 DHCPv4 / DHCPv6 / RA，过滤 AAAA，不写 KMS SRV）
+# ------------------------------------------------------------------------------
+uci set dhcp.lan.ignore='1'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.ndp='disabled'
+uci -q delete dhcp.lan.ra_flags
+uci -q delete dhcp.lan.ra_management
+
+# dnsmasq 适配旁路由：过滤 IPv6 AAAA 解析防止泄漏，放宽局域网域名重绑定保护
+uci set dhcp.@dnsmasq[0].filter_aaaa='1'
+uci set dhcp.@dnsmasq[0].rebind_protection='0'
+uci set dhcp.@dnsmasq[0].cachesize='2048'
+uci commit dhcp
+
+# 彻底禁用 odhcpd（不分发任何 DHCPv6 或 RA 路由通告）
+if [ -x /etc/init.d/odhcpd ]; then
+  /etc/init.d/odhcpd disable
+fi
+
+# ------------------------------------------------------------------------------
+# 4. 防火墙配置（fw4 / nftables 单臂旁路由最佳策略 + 兼容 OAF & Nikki）
+# ------------------------------------------------------------------------------
+uci set firewall.@defaults[0].synflood_protect='0'
+uci set firewall.@defaults[0].input='ACCEPT'
+uci set firewall.@defaults[0].output='ACCEPT'
+uci set firewall.@defaults[0].forward='ACCEPT'
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
+
+# 配置 LAN 区域开启动态伪装 (masq=1) 避免单臂旁路由不对称路由导致的断流与连接异常
+i=0
+while uci -q get firewall.@zone[$i] >/dev/null 2>&1; do
+  zname="$(uci -q get firewall.@zone[$i].name)"
+  if [ "$zname" = "lan" ]; then
+    uci set firewall.@zone[$i].input='ACCEPT'
+    uci set firewall.@zone[$i].output='ACCEPT'
+    uci set firewall.@zone[$i].forward='ACCEPT'
+    uci set firewall.@zone[$i].masq='1'
+    uci set firewall.@zone[$i].mtu_fix='1'
+  fi
+  i=$((i + 1))
+done
+
+# 清理无用的 wan 区域与 lan->wan 转发规则（倒序删除避免索引偏移）
+idx=10
+while [ $idx -ge 0 ]; do
+  if [ "$(uci -q get firewall.@zone[$idx].name)" = "wan" ]; then
+    uci delete firewall.@zone[$idx]
+  fi
+  if [ "$(uci -q get firewall.@forwarding[$idx].dest)" = "wan" ]; then
+    uci delete firewall.@forwarding[$idx]
+  fi
+  idx=$((idx - 1))
+done
+uci commit firewall
+
+# ------------------------------------------------------------------------------
+# 5. KMS (vlmcsd) 配置：默认启用 1688 端口，明确关闭 dnsmasq SRV 自动发现
+# ------------------------------------------------------------------------------
+if [ -f /etc/config/vlmcsd ]; then
+  if uci -q get vlmcsd.config >/dev/null 2>&1; then
+    uci set vlmcsd.config.enabled='1'
+    uci set vlmcsd.config.auto_activate='0'
+  elif uci -q get vlmcsd.@vlmcsd[0] >/dev/null 2>&1; then
+    uci set vlmcsd.@vlmcsd[0].enabled='1'
+    uci set vlmcsd.@vlmcsd[0].auto_activate='0'
+  fi
+  uci commit vlmcsd
+fi
+if [ -x /etc/init.d/vlmcsd ]; then
+  /etc/init.d/vlmcsd enable
+fi
+
+# ------------------------------------------------------------------------------
+# 6. OpenAppFilter (OAF) 配置：保持已编入状态，默认关闭不自启（零开销）
+# ------------------------------------------------------------------------------
+if [ -f /etc/config/appfilter ]; then
+  if uci -q get appfilter.global >/dev/null 2>&1; then
+    uci set appfilter.global.enable='0'
+  elif uci -q get appfilter.@global[0] >/dev/null 2>&1; then
+    uci set appfilter.@global[0].enable='0'
+  fi
+  uci commit appfilter
+fi
+if [ -x /etc/init.d/appfilter ]; then
+  /etc/init.d/appfilter disable
+fi
+
+# ------------------------------------------------------------------------------
+# 7. LuCI 界面与 Aurora 主题、Dashboard 配套（vnStat 监听 br-lan）
+# ------------------------------------------------------------------------------
+uci set luci.main.lang='zh_cn'
+if [ -d /www/luci-static/aurora ]; then
+  uci set luci.main.mediaurlbase='/luci-static/aurora'
+  uci set luci.themes.Aurora='/luci-static/aurora'
+fi
+uci commit luci
+
+# 单臂旁路由无 WAN 口，将 vnStat 流量统计默认指向 br-lan 以便 Dashboard 正常绘表
+if [ -f /etc/config/vnstat ]; then
+  uci -q delete vnstat.@vnstat[0].interface
+  uci add_list vnstat.@vnstat[0].interface='br-lan'
+  uci commit vnstat
+fi
+
+# 启用 qemu-guest-agent 方便绿联虚拟机面板获取状态与安全关机
+if [ -x /etc/init.d/qemu-ga ]; then
+  /etc/init.d/qemu-ga enable
+fi
+
+exit 0
