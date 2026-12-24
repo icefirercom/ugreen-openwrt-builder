@@ -127,6 +127,9 @@ jobs:
           fi
           mkdir -p openwrt/files/etc/nikki/run/ui
           cp -a files/. openwrt/files/
+          if [ "${ENABLE_OAF}" != "true" ]; then
+            rm -f openwrt/files/etc/modules.d/90-oaf
+          fi
           chmod +x openwrt/files/etc/uci-defaults/*
 
           echo ">>> 预置最新 GeoIP / GeoSite 数据库，彻底避免首次开机冷启动下载超时..."

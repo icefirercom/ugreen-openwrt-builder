@@ -180,18 +180,55 @@ if [ -x /etc/init.d/bandix ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 8. OpenAppFilter (OAF) 配置：保持已编入状态，默认关闭不自启（零开销）
+# 8. OpenAppFilter (OAF v7 / fwx) 配置：
+#    保持 oafd 服务正常自启（确保 LuCI 页面不报“加载失败”），
+#    但默认关闭应用过滤与记录开关，并设为旁路模式 (work_mode=1)，后期在网页一键开启
 # ------------------------------------------------------------------------------
-if [ -f /etc/config/appfilter ]; then
-  if uci -q get appfilter.global >/dev/null 2>&1; then
-    uci set appfilter.global.enable='0'
-  elif uci -q get appfilter.@global[0] >/dev/null 2>&1; then
-    uci set appfilter.@global[0].enable='0'
-  fi
-  uci commit appfilter
-fi
 if [ -x /etc/init.d/appfilter ]; then
-  /etc/init.d/appfilter disable
+  if [ ! -f /etc/config/fwx ]; then
+    mkdir -p /etc/config
+    cat > /etc/config/fwx <<'EOF'
+config global 'global'
+	option lan_ifname 'br-lan'
+	option tcp_rst '1'
+	option theme_mode '1'
+	option feature_token ''
+
+config appfilter 'appfilter'
+	option enable '0'
+
+config macfilter 'macfilter'
+	option enable '0'
+
+config record 'record'
+	option enable '0'
+	option record_time '3'
+	option app_valid_time '3'
+	option history_data_size '10'
+	option history_data_path '/tmp/oaf'
+	option base_data_path '/tmp/oaf'
+
+config network 'network'
+	option work_mode '1'
+
+config dashboard 'dashboard'
+
+config advanced 'advanced'
+	option disable_hnat '0'
+
+config status 'status'
+	option notice_status '0'
+EOF
+    chmod 0644 /etc/config/fwx
+  else
+    uci -q set fwx.global.lan_ifname='br-lan'
+    uci -q set fwx.network.work_mode='1'
+    uci -q set fwx.appfilter.enable='0'
+    uci -q set fwx.macfilter.enable='0'
+    uci -q set fwx.record.enable='0'
+    uci commit fwx
+  fi
+  /etc/init.d/appfilter enable
 fi
 
 # ------------------------------------------------------------------------------

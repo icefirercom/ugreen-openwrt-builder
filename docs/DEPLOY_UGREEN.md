@@ -230,23 +230,13 @@ rules:
 
 ---
 
-## 五、后期启用 OpenAppFilter (OAF) 指南
+## 五、后期启用 OpenAppFilter (OAF v7) 指南
 
-本固件已经随 Linux 6.12 内核完整编入了 `kmod-oaf`、`appfilter` 和 `luci-app-oaf`，且默认处于休眠关闭状态。以后当你需要开启上网行为管理时，无需重刷固件：
+本固件已经随 Linux 6.12 内核完整编入了 `kmod-oaf`、`appfilter` 和 `luci-app-oaf`，并通过 `/etc/modules.d/90-oaf` 开机自动加载内核模块、预置 `/etc/config/fwx` 为**旁路模式 (`work_mode=1`) 且默认关闭拦截开关**。以后当你需要开启上网行为管理时，无需重刷固件、无需进终端：
 
-1. **开启后台服务与开机自启**（在 SSH 或 TTYD 终端执行）：
-   ```sh
-   uci set appfilter.global.enable='1'
-   uci commit appfilter
-   /etc/init.d/appfilter enable
-   /etc/init.d/appfilter start
-
-   # 验证内核模块已成功加载
-   lsmod | grep oaf
-   ```
-2. **进入 Web 界面配置**：
-   刷新 LuCI 后台 → **服务 → 应用过滤**，即可按设备 MAC、应用分类（抖音、游戏、视频等）和时间段进行规则配置；如果应用列表为空，在界面上传最新的 `feature.cfg` 特征库即可。
-3. **与 Nikki 共存注意事项**：
+1. **直接在 Web 界面开启**：
+   进入 LuCI 后台 → **应用过滤 (OAF)**，打开应用过滤总开关即可生效（如需命令行核对状态：`lsmod | grep oaf` 与 `uci show fwx`）；如果应用列表为空，在界面上传最新的特征库即可。
+2. **与 Nikki / Bandix 共存注意事项**：
    - 保持防火墙 **软件/硬件流量分载 (Flow Offloading) 为关闭状态**（本固件默认已关闭）；
    - 国内 App（抖音、B 站、国内游戏等）在 Nikki 规则中保持 **直连 (`DIRECT`)**，这样 OAF 在 `br-lan` 上即可精准识别并拦截；
    - 若要拦截海外应用（如 YouTube / TikTok），因为其走加密代理，直接在 Nikki 规则里针对特定源 IP (`SRC-IP-CIDR,10.10.10.x/32`) 配 `REJECT` 效果最好。
